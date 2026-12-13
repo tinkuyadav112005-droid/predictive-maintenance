@@ -1,0 +1,63 @@
+x-app: &app
+  image: predictive-maintenance:latest
+  restart: unless-stopped
+
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  scorer:
+    <<: *app
+    build: .
+    environment:
+      PDM_BUS: kafka
+      KAFKA_SERVERS: kafka:9092
+      ALERT_THRESHOLD: ${ALERT_THRESHOLD:-0.7}
+      WEBHOOK_URL: ${WEBHOOK_URL:-http://webhook:9000}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      kafka: {condition: service_healthy}
+      webhook: {condition: service_started}
+    healthcheck:
+      test: python -c "import urllib.request as u; u.urlopen('http://localhost:8000/health')"
+      interval: 10s
+      retries: 6
+      start_period: 20s
+
+  producer:
+    <<: *app
+    command: python -m pdm.producer
+    environment:
+      KAFKA_SERVERS: kafka:9092
+      INTERVAL_S: ${INTERVAL_S:-0.5}
+      MACHINES: ${MACHINES:-6}
+    depends_on:
+      scorer: {condition: service_started}
+      kafka: {condition: service_healthy}
+
+  webhook:
+    <<: *app
+    command: python -m pdm.webhook_receiver
+    build: .

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Predictive maintenance</title>
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --ink:#171a1f; --muted:#667080; --line:#dde1e7;
+          --series:#2563c9; --ok:#17803d; --warn:#a85d00; --crit:#c2261f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111317; --card:#1a1d23; --ink:#e8eaee; --muted:#98a1b0; --line:#2c313a;
+            --series:#6ea2ff; --ok:#4cc375; --warn:#eda13c; --crit:#ff6b62; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--ink);
+         font:14px/1.45 system-ui, sans-serif; }
+  h1 { font-size:20px; margin:0; } h2 { font-size:15px; margin:22px 0 8px; }
+  .muted { color:var(--muted); }
+  .grid { display:grid; gap:10px; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  button.card { font:inherit; color:inherit; text-align:left; cursor:pointer; }
+  button.card[aria-pressed="true"] { outline:2px solid var(--series); }
+  .big { font-size:28px; font-weight:650; font-variant-numeric:tabular-nums; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .crit { color:var(--crit); }
+  svg { display:block; width:100%; height:70px; overflow:visible; }
+  svg.tall { height:160px; }
+  polyline { fill:none; stroke:var(--series); stroke-width:2; vector-effect:non-scaling-stroke; }
+  .limit { stroke:var(--crit); stroke-dasharray:5 4; vector-effect:non-scaling-stroke; }
+  .scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { padding:6px 10px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
+</style>
+</head>
+<body>
+<h1>Predictive maintenance</h1>
+<div id="status" class="muted" role="status">Connecting…</div>
+<h2>Fleet: probability of failure within 24 hours</h2>
+<div id="fleet" class="grid"></div>
+<h2 id="detail-title">Machine detail</h2>
+<div class="card">
+  <div class="muted">Failure probability, last 48 hours of machine time. Dashed line: alert threshold.</div>
+  <div id="probability"></div>
+</div>
+<div id="sensors" class="grid" style="margin-top:10px"></div>
+<h2>Alerts</h2>
+<div class="card scroll">
+  <table>
+    <thead><tr><th>Machine time</th><th>Machine</th><th>Probability</th><th>Delivery</th></tr></thead>
+    <tbody id="alerts"></tbody>
+  </table>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const pct = p => p === null ? "–" : Math.round(p * 100) + "%";
+const time = t => t.slice(0, 16).replace("T", " ");
+let selected = null;
+
+function level(m, threshold) {
+  if (m.probability === null) return ["muted", `Warming up ${pct(m.warmup)}`];
+  if (m.alert) return ["crit", "▲ Alert"];
+  if (m.probability >= threshold / 2) return ["warn", "◆ Watch"];
+  return ["ok", "● Normal"];
+}
+
+function line(values, { min, max, limit, tall } = {}) {
+  const known = values.filter(v => v !== null);
+  if (!known.length) return "<svg></svg>";
+  const lo = min ?? Math.min(...known), hi = max ?? Math.max(...known);
+  const y = v => 100 - ((v - lo) / ((hi - lo) || 1)) * 100;
+  const x = i => (i / Math.max(values.length - 1, 1)) * 100;
+  const points = values.map((v, i) => v === null ? "" : `${x(i)},${y(v)}`).join(" ");
+  const rule = limit === undefined ? ""
+    : `<line class="limit" x1="0" x2="100" y1="${y(limit)}" y2="${y(limit)}"/>`;
+  return `<svg class="${tall ? "tall" : ""}" viewBox="0 0 100 100" preserveAspectRatio="none">
+            ${rule}<polyline points="${points}"/></svg>`;
+}
+
+function renderFleet(state) {
+  $("fleet").innerHTML = state.machines.map(m => {
+    const [cls, label] = level(m, state.threshold);
+    const notes = [m.drift && `Check sensor (drift or early wear): ${m.drift}`,
+                   m.offline.length && `Offline: ${m.offline.join(", ")}`].filter(Boolean);
+    return `<button class="card" data-id="${esc(m.machine_id)}"
+                    aria-pressed="${m.machine_id === selected}">
+      <div>${esc(m.machine_id)} <span class="${cls}">${label}</span></div>
+      <div class="big ${cls}">${pct(m.probability)}</div>
+      <div class="warn">${esc(notes.join(" · "))}</div></button>`;
+  }).join("");
+}
+
+function renderDetail(state, history) {
+  $("detail-title").textContent = `Machine detail: ${selected}`;
+  $("probability").innerHTML = line(history.map(h => h.probability),
+    { min: 0, max: 1, limit: state.threshold, tall: true });
+  $("sensors").innerHTML = state.sensors.map(name => {
+    const values = history.map(h => h[name]);
+    const last = values.at(-1);
+    const known = values.filter(v => v !== null);
+    const range = known.length
+      ? `range ${Math.min(...known).toFixed(1)} to ${Math.max(...known).toFixed(1)}` : "";
+    return `<div class="card"><div class="muted">${esc(name)}</div>
+      <div class="big">${last === null ? "missing" : last.toFixed(1)}</div>
+      ${line(values)}<div class="muted">${range}</div></div>`;
+  }).join("");
+}
+
+async function getJSON(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+
+async function refresh() {
+  try {
+    const state = await getJSON("/api/state");
+    selected ??= state.machines[0]?.machine_id ?? null;
+    const s = state.stats;
+    $("status").textContent = (state.healthy ? "Live" : "No recent data")
+      + ` · ${s.processed ?? 0} readings · ${s.missing_values ?? 0} missing values filled`
+      + ` · ${(s.invalid ?? 0) + (s.out_of_order ?? 0)} rejected · threshold ${pct(state.threshold)}`;
+    renderFleet(state);
+    $("alerts").innerHTML = state.alerts.map(a => `<tr><td>${esc(time(a.timestamp))}</td>
+      <td>${esc(a.machine_id)}</td><td class="crit">${pct(a.probability)}</td>
+      <td>${esc(a.delivery)}</td></tr>`).join("")
+      || `<tr><td colspan="4" class="muted">No alerts yet</td></tr>`;
+    if (selected) renderDetail(state, await getJSON(`/api/machines/${encodeURIComponent(selected)}`));
+  } catch (error) {
+    $("status").textContent = "Cannot reach the scoring service. Retrying…";
+  }
+}
+
+$("fleet").addEventListener("click", event => {
+  const card = event.target.closest("[data-id]");
+  if (card) { selected = card.dataset.id; refresh(); }
+});
+
+(async function loop() { await refresh(); setTimeout(loop, 1000); })();
+</script>
+</body>
+</html>
